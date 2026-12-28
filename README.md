@@ -1,522 +1,199 @@
-# <span style="font-size:larger;">MACE</span>
+# MACE-SOG
 
-[![GitHub release](https://img.shields.io/github/release/ACEsuit/mace.svg)](https://GitHub.com/ACEsuit/mace/releases/)
-[![Paper](https://img.shields.io/badge/Paper-NeurIPs2022-blue)](https://openreview.net/forum?id=YPpSngE-ZU)
-[![License](https://img.shields.io/badge/License-MIT%202.0-blue.svg)](https://opensource.org/licenses/mit)
-[![GitHub issues](https://img.shields.io/github/issues/ACEsuit/mace.svg)](https://GitHub.com/ACEsuit/mace/issues/)
-[![Documentation Status](https://readthedocs.org/projects/mace/badge/)](https://mace-docs.readthedocs.io/en/latest/)
-[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.14103332-blue.svg)](https://doi.org/10.5281/zenodo.14103332)
-[![Coverage](https://coveralls.io/repos/github/ACEsuit/mace/badge.svg?branch=develop)](https://coveralls.io/github/ACEsuit/mace/?branch=develop)
+Equivariant **MACE** (`ScaleShiftMACE` / `MACE-OMAT-0` / `MACE-MP`) extended with
+**[SOG 2.0](https://github.com/Johnsonjz/sog)** real-space sum-of-Gaussians
+long-range electrostatics (`mace.modules.sog`: `MACESOG`, `MACESOGDeployable`,
+`PureSphericalHarmonics`).
 
-## Project status
+Standard MACE foundation models (`MACE-OMAT-0`, `MACE-MP-0`, `MACE-OFF23`) are
+strictly short-range message-passing potentials. **MACE-SOG** couples a
+single-hop real-space 7-Gaussian `SOGKernel` ($r_{\text{cut}} = r_{\max}$,
+**never** scaled by `num_interactions`) and a per-atom latent-charge readout
+head onto `ScaleShiftMACE` with:
 
-**MACE is being rewritten toward v1.0.** The rewrite happens in the open on the
-[`mace-reforge`](https://github.com/ACEsuit/mace/tree/mace-reforge) branch, and
-tracks progress on [its board](https://github.com/orgs/ACEsuit/projects/2).
+- **Training (`MACESOG` & `MACESOG.from_pretrained`)**: exact periodic direct
+  $k$-sum / non-periodic pair sum in a single PyTorch autograd graph (`E`, `F`,
+  and symmetric-strain `stress`/`virial`).
+- **Deployment (`MACESOGDeployable` 1F+1B + AOTI `.pt2`)**: single-graph 1F+1B
+  execution via the CUDA custom op `sogkspace::latent_charge_sum` (`midtown`
+  CubeS₂ / `quads` / `bspline`, `ad`/`ik` forces, variable-cell NPT CUDA Graph
+  Replay, and `make_fx` / `torch.export` / AOTInductor `.pt2` packaging).
 
-**v0.3.x remains the supported line.** It keeps taking bug fixes, and nothing
-about installing or using MACE changes today. v1.0 will not preserve code
-compatibility, and trained checkpoints will migrate through an explicit
-converter rather than loading directly; functionality is preserved.
+> **Weight Sharing with [`symmetrix-xl-sog`](https://github.com/Johnsonjz/symmetrix-xl-sog):**
+> Because Symmetrix-XL natively accelerates standard two-layer MH-0 MACE
+> checkpoints, **we train only one converged `MACE-OMAT-0-medium + SOG 2.0`
+> model per dataset** (using MACE's native two-stage readout: `LinearReadoutBlock`
+> + `NonLinearReadoutBlock(64x0e)`, +8.4k parameters / +0.09% of the 9.06M
+> medium model) and **share the exact same converged weights** across both
+> `mace-sog` (PyTorch / CUDA Graph / AOTI) and `symmetrix-xl-sog` (native
+> C++/Kokkos CUDA SM90 `staged` + LAMMPS NVE/NPT, FP64 parity `3.4e-8 eV` /
+> FP32 staged parity `4.7e-7 eV`).
 
-Planning to contribute while this is under way? Read
-[CONTRIBUTING.md](CONTRIBUTING.md) first. It says what we can accept into v0.3
-and what belongs in v1. The answer depends on whether we can carry your change
-over.
+## Converged Benchmark Results (`MACE-OMAT-0-medium` vs `MACE-SOG`)
 
-## Table of contents
+Pretrained `mace-omat-0-medium` (`9.06M` params, `r_max = 6.0 Å`, MH-0) fine-tuned
+for 20 epochs (AdamW, cosine decay, EMA 0.995; backbone LR `1.5e-4`, SOG readout
+LR `1e-3`, kernel LR `3e-4`) on the exact same splits as `dpa4c-sog`:
+- **H2O-SCAN0** (5,936 train / 697 val / 716 test, 192 atoms): **energy + forces
+  only** (H2O-SCAN0 virials are invalid and excluded).
+- **LGPS-PBE** (5,241 train / 654 val / 654 test) and **LGPS-PBEsol**
+  (2,265 train / 285 val / 285 test): energy + forces + masked stress.
 
-- [MACE](#mace)
-  - [Table of contents](#table-of-contents)
-  - [Project status](#project-status)
-  - [About MACE](#about-mace)
-  - [Documentation](#documentation)
-  - [Installation](#installation)
-    - [pip installation](#installation-from-pypi)
-    - [pip installation from source](#installation-from-source)
-  - [Usage](#usage)
-    - [Training](#training)
-    - [Evaluation](#evaluation)
-  - [Tutorials](#tutorials)
-  - [CUDA acceleration with cuEquivariance](#cuda-acceleration-with-cuequivariance)
-  - [Weights and Biases for experiment tracking](#weights-and-biases-for-experiment-tracking)
-  - [Pretrained Foundation Models](#pretrained-foundation-models)
-    - [MACE-MP: Materials Project Force Fields](#mace-mp-materials-project-force-fields)
-      - [Example usage in ASE](#example-usage-in-ase)
-    - [MACE-OFF: Transferable Organic Force Fields](#mace-off-transferable-organic-force-fields)
-      - [Example usage in ASE](#example-usage-in-ase-1)
-    - [MACE-Polar: Electrostatics foundation models](#mace-polar-electrostatics-foundation-models)
-    - [Finetuning foundation models](#finetuning-foundation-models)
-    - [Latest recommended foundation models](#latest-recommended-foundation-models)
-  - [Caching](#caching)
-  - [What changes in MACE v1.0](#what-changes-in-mace-v10)
-  - [Development](#development)
-  - [Contributing](#contributing)
-  - [References](#references)
-  - [Contact](#contact)
-  - [License](#license)
+### Held-out Test Accuracy (Shared Weights with `symmetrix-xl-sog`)
 
-## About MACE
+| Dataset | Model | Params | E MAE (meV/at) | E RMSE (meV/at) | F MAE (meV/Å) | F RMSE (meV/Å) | S MAE (GPa) | V RMSE (meV/at) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **H2O-SCAN0** *(E+F)* | `mace-omat-0-medium` (SR) | 9.06M | **0.140** | **0.175** | 26.05 | 44.06 | — | — |
+| **H2O-SCAN0** *(E+F)* | **`MACE-SOG`** | 9.07M | 0.151 | 0.187 | **25.89 (-0.6%)** | **43.96 (-0.2%)** | — | — |
+| **LGPS-PBE** *(all)* | `mace-omat-0-medium` (SR) | 9.06M | 0.285 | 0.439 | 16.53 | 23.25 | 0.0380 | 5.866 |
+| **LGPS-PBE** *(all)* | **`MACE-SOG`** | 9.07M | **0.236 (-17.3%)** | **0.374 (-14.7%)** | **13.43 (-18.8%)** | **19.16 (-17.6%)** | **0.0351 (-7.6%)** | **5.423 (-7.6%)** |
+| **LGPS-PBE** *(400-atom)* | `mace-omat-0-medium` (SR) | 9.06M | 0.219 | 0.283 | 17.15 | 23.85 | 0.0364 | 5.434 |
+| **LGPS-PBE** *(400-atom)* | **`MACE-SOG`** | 9.07M | **0.160 (-27.0%)** | **0.197 (-30.6%)** | **13.83 (-19.3%)** | **19.52 (-18.1%)** | **0.0335 (-7.8%)** | **5.016 (-7.7%)** |
+| **LGPS-PBEsol** *(all)* | `mace-omat-0-medium` (SR) | 9.06M | 0.250 | 0.370 | 18.01 | 25.57 | 0.0329 | 4.894 |
+| **LGPS-PBEsol** *(all)* | **`MACE-SOG`** | 9.07M | **0.224 (-10.3%)** | **0.332 (-10.1%)** | **14.92 (-17.1%)** | **21.31 (-16.6%)** | **0.0324 (-1.7%)** | **4.779 (-2.4%)** |
 
-MACE provides fast and accurate machine learning interatomic potentials with higher order equivariant message passing.
+> On compact 12.4 Å water cells (`H2O-SCAN0`), a 2-layer $r_{\max} = 6.0\text{ Å}$
+> message-passing MACE backbone already spans the entire cell ($2 r_{\max} = 12\text{ Å}$),
+> so force gain is modest (`-0.6%`); on superionic 400-atom LGPS cells
+> ($18\times 18\times 26\text{ Å}^3$), adding SOG 2.0 reduces energy RMSE by
+> **-30.6%** and force MAE by **-19.3%** with only **+0.09%** parameters.
 
-This repository contains the MACE reference implementation developed by
-Ilyes Batatia, Gregor Simm, David Kovacs, and the group of Gabor Csanyi, and friends (see Contributors).
+### PyTorch MD Performance Overhead (1× NVIDIA H20, CUDA Graph 1F+1B & LAMMPS)
 
-Also available:
+| System | Mode (`dt`) | `MACE` SR (ms/step) | `MACE-SOG` (ms/step) | Overhead |
+| :--- | :--- | ---: | ---: | ---: |
+| **H2O (192 atoms)** | GPU CUDA Graph (0.5 fs) | 19.34 | 19.26 | **< 1%** |
+| **H2O (192 atoms)** | LAMMPS NVE / NPT (0.5 fs) | 66.07 / 65.23 | 65.14 / 64.89 | **< 1%** |
+| **H2O (1,536 atoms)** | GPU CUDA Graph (0.5 fs) | 139.50 | 139.11 | **< 1%** |
+| **H2O (1,536 atoms)** | LAMMPS NVE / NPT (0.5 fs) | 455.05 / 464.76 | 435.81 / 439.44 | **< 1%** |
+| **LGPS (400 atoms)** | GPU CUDA Graph (1.0 fs) | 24.85 | 24.67 | **< 1%** |
+| **LGPS (400 atoms)** | LAMMPS NVE / NPT (1.0 fs) | 69.34 / 72.84 | 70.37 / 69.36 | **+1.5% / < 1%** |
+| **LGPS (3,200 atoms)** | GPU CUDA Graph (1.0 fs) | 182.17 | 181.30 | **< 1%** |
+| **LGPS (3,200 atoms)** | LAMMPS NVE / NPT (1.0 fs) | 518.06 / 518.58 | 521.75 / 513.28 | **+0.7% / < 1%** |
 
-- [MACE in JAX](https://github.com/ACEsuit/mace-jax), currently about 2x times faster at evaluation, but training is recommended in PyTorch for optimal performances.
-- [MACE layers](https://github.com/ACEsuit/mace-layer) for constructing higher order equivariant graph neural networks for arbitrary 3D point clouds.
+For **15–35× faster** MD execution of the exact same converged weights, export
+the checkpoint to [`symmetrix-xl-sog`](https://github.com/Johnsonjz/symmetrix-xl-sog).
 
-## Documentation
+## Quick Start & Tests
 
-A partial documentation is available at: <https://mace-docs.readthedocs.io>
+```bash
+# 1. Install SOG 2.0 (with libsog_kspace_op.so for CUDA 1F+1B)
+git clone https://github.com/Johnsonjz/sog.git && pip install -e sog
 
-## Installation
+# 2. Install MACE-SOG
+pip install -e .
 
-### 1. Requirements
-
-- Python >= 3.11
-- [PyTorch](https://pytorch.org/) >= 2.5
-
-**Make sure to install PyTorch.** Please refer to the [official PyTorch installation](https://pytorch.org/get-started/locally/) for the installation instructions. Select the appropriate options for your system.
-
-### Installation from PyPI
-
-This is the recommended way to install MACE.
-
-```sh
-pip install --upgrade pip
-pip install mace-torch
+# 3. Run the 26-test SOG verification suite (training, FD, CUDA op, NPT Graph, AOTI .pt2)
+pytest tests/extensions/sog/ -q
 ```
 
-**Note:** The homonymous package on [PyPI](https://pypi.org/project/MACE/) has nothing to do with this one.
-
-For D3 dispersion corrections with `mace_mp(..., dispersion=True)`, install the optional `torch-dftd` dependency:
-
-```sh
-pip install "mace-torch[dftd]"
-```
-
-### Installation from source
-
-```sh
-git clone https://github.com/ACEsuit/mace.git
-pip install ./mace
-```
-
-## Usage
-
-### Training
-
-To train a MACE model, you can use the `mace_run_train` script, which should be in the usual place that pip places binaries (or you can explicitly run `python3 <path_to_cloned_dir>/mace/cli/run_train.py`)
-
-```sh
-mace_run_train \
-    --name="MACE_model" \
-    --train_file="train.xyz" \
-    --valid_fraction=0.05 \
-    --test_file="test.xyz" \
-    --config_type_weights='{"Default":1.0}' \
-    --E0s='{1:-13.663181292231226, 6:-1029.2809654211628, 7:-1484.1187695035828, 8:-2042.0330099956639}' \
-    --model="MACE" \
-    --hidden_irreps='128x0e + 128x1o' \
-    --r_max=5.0 \
-    --batch_size=10 \
-    --max_num_epochs=1500 \
-    --stage_two \
-    --start_stage_two=1200 \
-    --ema \
-    --ema_decay=0.99 \
-    --amsgrad \
-    --restart_latest \
-    --device=cuda \
-```
-
-To give a specific validation set, use the argument `--valid_file`. To set a larger batch size for evaluating the validation set, specify `--valid_batch_size`.
-
-To control the model's size, you need to change `--hidden_irreps`. For most applications, the recommended default model size is `--hidden_irreps='256x0e'` (meaning 256 invariant messages) or `--hidden_irreps='128x0e + 128x1o'`. If the model is not accurate enough, you can include higher order features, e.g., `128x0e + 128x1o + 128x2e`, or increase the number of channels to `256`. It is also possible to specify the model using the `--num_channels=128` and `--max_L=1` keys.
-
-It is usually preferred to add the isolated atoms to the training set, rather than reading in their energies through the command line like in the example above. To label them in the training set, set `config_type=IsolatedAtom` in their info fields.
-
-When training a model from scratch, if you prefer not to use or do not know the energies of the isolated atoms, you can use the option `--E0s="average"` which estimates the atomic energies using least squares regression. Note that using fitted E0s corresponds to fitting the deviations of the atomic energies from the average, rather than fitting the atomization energy (which is the case when using isolated-atom E0s), and this will most likely result in less stable potentials for molecular dynamics applications.
-
-When finetuning foundation models, you can use `--E0s="estimated"`, which estimates the atomic reference energies by solving a linear system that optimally corrects the foundation model's predictions on the training data. This approach computes E0 corrections by first running the foundation model on all training configurations, computing the prediction errors (reference energies minus predicted energies), and then solving a least-squares system to find optimal E0 corrections for each element. This is preferable in general over the 'average' option.
-
-If the keyword `--stage_two` (previously called swa) is enabled, the energy weight of the loss is increased for the last ~20% of the training epochs (from `--start_stage_two` epochs). This setting usually helps lower the energy errors.
-
-The precision can be changed using the keyword `--default_dtype`, the default is `float64` but `float32` gives a significant speed-up (usually a factor of x2 in training).
-
-The keywords `--batch_size` and `--max_num_epochs` should be adapted based on the size of the training set. The batch size should be increased when the number of training data increases, and the number of epochs should be decreased. A heuristic for initial settings, is to consider the number of gradient update constant to 200 000, which can be computed as $\text{max-num-epochs}*\frac{\text{num-configs-training}}{\text{batch-size}}$.
-
-To train on energies only with `--loss=weighted` or `--loss=l1l2energyforces`, set `--compute_forces=False --forces_weight=0` (and `--stage_two_forces_weight=0` with `--stage_two`). Without force labels, the default `--scaling=rms_forces_scaling` falls back to no scaling, so consider `--scaling=std_scaling`.
-
-The code can handle training set with heterogeneous labels, for example containing both bulk structures with stress and isolated molecules. In this example, to make the code ignore stress on molecules, append to your molecules configuration a `config_stress_weight = 0.0`.
-
-By default, a figure displaying the progression of loss and RMSEs during training, along with a scatter plot of the model's inferences on the train, validation, and test sets, will be generated in the results folder at the end of training. This can be disabled using `--plot False`. To track these metrics throughout training (excluding inference on the test set), you can enable periodic plotting for the train and validation sets by specifying `--plot_frequency N`, which updates the plots every Nth epoch.
-
-#### Apple Silicon GPU acceleration
-
-To use Apple Silicon GPU acceleration make sure to install the latest PyTorch version and specify `--device=mps`.
-
-#### Multi-GPU training
-
-For multi-GPU training, use the `--distributed` flag. This will use PyTorch's DistributedDataParallel module to train the model on multiple GPUs. Combine with on-line data loading for large datasets (see below). An example slurm script can be found in `mace/scripts/distributed_example.sbatch`.
-
-#### YAML configuration
-
-Option to parse all or some arguments using a YAML is available. For example, to train a model using the arguments above, you can create a YAML file `your_configs.yaml` with the following content:
-
-```yaml
-name: nacl
-seed: 2024
-train_file: train.xyz
-stage_two: yes
-start_stage_two: 1200
-max_num_epochs: 1500
-device: cpu
-test_file: test.xyz
-E0s:
-  41: -1029.2809654211628
-  38: -1484.1187695035828
-  8: -2042.0330099956639
-config_type_weights:
-  Default: 1.0
-
-```
-
-And append to the command line `--config="your_configs.yaml"`. Any argument specified in the command line will overwrite the one in the YAML file.
-
-### Evaluation
-
-To evaluate your MACE model on an XYZ file, run the `mace_eval_configs`:
-
-```sh
-mace_eval_configs \
-    --configs="your_configs.xyz" \
-    --model="your_model.model" \
-    --output="./your_output.xyz"
-```
-
-## Tutorials
-
-You can run our [Colab tutorial](https://colab.research.google.com/drive/1D6EtMUjQPey_GkuxUAbPgld6_9ibIa-V?authuser=1#scrollTo=Z10787RE1N8T) to quickly get started with MACE.
-
-We also have a more detailed Colab tutorials on:
-
-- [Introduction to MACE training and evaluation](https://colab.research.google.com/drive/1ZrTuTvavXiCxTFyjBV4GqlARxgFwYAtX)
-- [Introduction to MACE active learning and fine-tuning](https://colab.research.google.com/drive/1oCSVfMhWrqHTeHbKgUSQN9hTKxLzoNyb)
-- [MACE theory and code (advanced)](https://colab.research.google.com/drive/1AlfjQETV_jZ0JQnV5M3FGwAM2SGCl2aU)
-
-## CUDA acceleration with cuEquivariance
-
-MACE supports CUDA acceleration with the cuEquivariance library. To install the library and use the acceleration, see our documentation at <https://mace-docs.readthedocs.io/en/latest/guide/cuda_acceleration.html>.
-
-## On-line data loading for large datasets
-
-If you have a large dataset that might not fit into the GPU memory it is recommended to preprocess the data on a CPU and use on-line dataloading for training the model. To preprocess your dataset specified as an xyz file run the `preprocess_data.py` script. An example is given here:
-
-```sh
-mkdir processed_data
-python ./mace/scripts/preprocess_data.py \
-    --train_file="/path/to/train_large.xyz" \
-    --valid_fraction=0.05 \
-    --test_file="/path/to/test_large.xyz" \
-    --atomic_numbers="[1, 6, 7, 8, 9, 15, 16, 17, 35, 53]" \
-    --r_max=4.5 \
-    --h5_prefix="processed_data/" \
-    --compute_statistics \
-    --E0s="average" \
-    --seed=123 \
-```
-
-To see all options and a little description of them run `python ./mace/scripts/preprocess_data.py --help` . The script will create a number of HDF5 files in the `processed_data` folder which can be used for training. There will be one folder for training, one for validation and a separate one for each `config_type` in the test set. To train the model use the `run_train.py` script as follows:
-
-```sh
-python ./mace/scripts/run_train.py \
-    --name="MACE_on_big_data" \
-    --num_workers=16 \
-    --train_file="./processed_data/train.h5" \
-    --valid_file="./processed_data/valid.h5" \
-    --test_dir="./processed_data" \
-    --statistics_file="./processed_data/statistics.json" \
-    --model="ScaleShiftMACE" \
-    --num_interactions=2 \
-    --num_channels=128 \
-    --max_L=1 \
-    --correlation=3 \
-    --batch_size=32 \
-    --valid_batch_size=32 \
-    --max_num_epochs=100 \
-    --stage_two \
-    --start_stage_two=60 \
-    --ema \
-    --ema_decay=0.99 \
-    --amsgrad \
-    --error_table='PerAtomMAE' \
-    --device=cuda \
-    --seed=123 \
-```
-
-## Weights and Biases for experiment tracking
-
-If you would like to use MACE with Weights and Biases to log your experiments simply install with
-
-```sh
-pip install ./mace[wandb]
-```
-
-And specify the necessary keyword arguments (`--wandb`, `--wandb_project`, `--wandb_entity`, `--wandb_name`, `--wandb_log_hypers`)
-
-## Pretrained Foundation Models
-
-We provide a series of pretrained foundation models for various applications. These models can be used directly for inference, or as a starting point for fine-tuning on a new dataset.
-Foundation models are a rapidly evolving field. Please look at the [MACE-MP GitHub repository](https://github.com/ACEsuit/mace-foundations/releases) and the [MACE-OFF23 GitHub repository](https://github.com/ACEsuit/mace-off/releases) for the latest releases.
-
-### Latest Recommended Foundation Models
-
-| Model Name           | Elements Covered | Training Dataset | Level of Theory     | Target System     | Model Size                                                                                                                                                                                                                                                                                                                                                                        | GitHub Release | Notes                                                              | License |
-| -------------------- | ---------------- | ---------------- | ------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------ | ------- |
-| MACE-MP-0a           | 89               | MPTrj            | DFT (PBE+U)         | Materials         | [small](https://github.com/ACEsuit/mace-foundations/releases/download/mace_mp_0/2023-12-10-mace-128-L0_energy_epoch-249.model), [medium](https://github.com/ACEsuit/mace-foundations/releases/download/mace_mp_0/2023-12-03-mace-128-L1_epoch-199.model), [large](https://github.com/ACEsuit/mace-foundations/releases/download/mace_mp_0/2024-01-07-mace-128-L2_epoch-199.model) | >=v0.3.6       | Initial release of foundation model.                               | MIT     |
-| MACE-MP-0b3          | 89               | MPTrj            | DFT (PBE+U)         | Materials         | [medium](https://github.com/ACEsuit/mace-foundations/releases/download/mace_mp_0b3/mace-mp-0b3-medium.model)                                                                                                                                                                                                                                                                      | >=v0.3.10      | Improved high pressure stability and reference energies.           | MIT     |
-| MACE-MPA-0           | 89               | MPTrj + sAlex    | DFT (PBE+U)         | Materials         | [medium-mpa-0](https://github.com/ACEsuit/mace-foundations/releases/download/mace_mpa_0/mace-mpa-0-medium.model)                                                                                                                                                                                                                                                                  | >=v0.3.10      | Improved accuracy for materials, improved high pressure stability. | MIT     |
-| MACE-OMAT-0          | 89               | OMAT             | DFT (PBE+U) VASP 54 | Materials         | [medium-omat-0](https://github.com/ACEsuit/mace-foundations/releases/download/mace_omat_0/mace-omat-0-medium.model)                                                                                                                                                                                                                                                               | >=v0.3.10      |                                                                    | ASL     |
-| MACE-OFF23           | 10               | SPICE v1         | DFT (wB97M+D3)      | Organic Chemistry | [small](https://github.com/ACEsuit/mace-off/blob/main/mace_off23/MACE-OFF23_small.model), [medium](https://github.com/ACEsuit/mace-off/blob/main/mace_off23/MACE-OFF23_medium.model), [large](https://github.com/ACEsuit/mace-off/blob/main/mace_off23/MACE-OFF23_large.model)                                                                                                    | >=v0.3.6       | Initial release covering neutral organic chemistry.                | ASL     |
-| MACE-MATPES-PBE-0    | 89               | MATPES-PBE       | DFT (PBE)           | Materials         | [medium](https://github.com/ACEsuit/mace-foundations/releases/download/mace_matpes_0/MACE-matpes-pbe-omat-ft.model)                                                                                                                                                                                                                                                               | >=v0.3.10      | No +U correction.                                                  | ASL     |
-| MACE-MATPES-r2SCAN-0 | 89               | MATPES-r2SCAN    | DFT (r2SCAN)        | Materials         | [medium](https://github.com/ACEsuit/mace-foundations/releases/download/mace_matpes_0/MACE-matpes-r2scan-omat-ft.model)                                                                                                                                                                                                                                                            | >=v0.3.10      | Better functional for materials.                                   | ASL     |
-| MACE-OMOL-0 | 89               | OMOL    | DFT (wB97M-VV10)        | Molecules/Transition metals/Cations         | [large](https://github.com/ACEsuit/mace-foundations/releases/download/mace_omol_0/MACE-omol-0-extra-large-1024.model)                                                                                                                                                                                                                                                           | >=v0.3.14      | Charge/Spin embedding, very good molecular accuracy.                                   | ASL     |
-| MACE-MH-0/1 | 89               | OMAT/OMOL/OC20/MATPES    | DFT (PBE/R2SCAN/wB97M-VV10)        | Inorganic crystals, molecules and surfaces. [More info.](https://huggingface.co/mace-foundations/mace-mh-1)         | [mh-0](https://github.com/ACEsuit/mace-foundations/releases/download/mace_mh_1/mace-mh-0.model) [mh-1](https://github.com/ACEsuit/mace-foundations/releases/download/mace_mh_1/mace-mh-1.model)                                                                                                                                                                                                                                                           | >=v0.3.14      | Very good cross domain performance on surfaces/bulk/molecules.   | ASL     |
-
-### MACE-MP: Materials Project Force Fields
-
-We have collaborated with the Materials Project (MP) to train a universal MACE potential covering 89 elements on 1.6 M bulk crystals in the [MPTrj dataset](https://figshare.com/articles/dataset/23713842) selected from MP relaxation trajectories.
-The models are released on GitHub at <https://github.com/ACEsuit/mace-foundations>.
-If you use them please cite [our paper](https://arxiv.org/abs/2401.00096) which also contains an large range of example applications and benchmarks.
-
-> [!CAUTION]
-> The MACE-MP models are trained on MPTrj raw DFT energies from VASP outputs, and are not directly comparable to the MP's DFT energies or CHGNet's energies, which have been applied MP2020Compatibility corrections for some transition metal oxides, fluorides (GGA/GGA+U mixing corrections), and 14 anions species (anion corrections). For more details, please refer to the [MP Documentation](https://docs.materialsproject.org/methodology/materials-methodology/thermodynamic-stability/thermodynamic-stability/anion-and-gga-gga+u-mixing) and [MP2020Compatibility.yaml](https://github.com/materialsproject/pymatgen/blob/master/pymatgen/entries/MP2020Compatibility.yaml).
-
-#### Example usage in ASE
-
-```py
-from mace.calculators import mace_mp
-from ase import build
-
-atoms = build.molecule('H2O')
-calc = mace_mp(model="medium", dispersion=False, default_dtype="float32", device='cuda')
-atoms.calc = calc
-print(atoms.get_potential_energy())
-```
-
-### MACE-OFF: Transferable Organic Force Fields
-
-There is a series (small, medium, large) transferable organic force fields. These can be used for the simulation of organic molecules, crystals and molecular liquids, or as a starting point for fine-tuning on a new dataset. The models are released under the [ASL license](https://github.com/gabor1/ASL).
-The models are released on GitHub at <https://github.com/ACEsuit/mace-off>.
-If you use them please cite [our paper](https://arxiv.org/abs/2312.15211) which also contains detailed benchmarks and example applications.
-
-#### Example usage in ASE
-
-```py
-from mace.calculators import mace_off
-from ase import build
-
-atoms = build.molecule('H2O')
-calc = mace_off(model="medium", device='cuda')
-atoms.calc = calc
-print(atoms.get_potential_energy())
-```
-
-#### Optional FP64 total-energy accumulation
-
-For `ScaleShiftMACE` checkpoints, the ASE calculator can accumulate total-energy
-terms in FP64 while retaining the model's output dtype:
-
-```py
-from mace.calculators import MACECalculator
-
-calc = MACECalculator(
-    model_paths="model.model",
-    device="cuda",
-    default_dtype="float32",
-    energy_accumulation_dtype="float64",
+```python
+import torch
+from mace.modules.sog import MACESOG
+
+sr = torch.load("mace-omat-0-medium.model", map_location="cpu", weights_only=False)
+model = MACESOG.from_pretrained(
+    sr,
+    sog_arguments={
+        "charge_mlp_irreps": "64x0e",
+        "mode": "direct",
+        "trainable_kernel": True,
+        "charge_neutral": True,
+        "output_scale": 0.1,
+    },
 )
 ```
 
-The default, `energy_accumulation_dtype=None`, preserves the existing reductions.
-The opt-in policy accumulates atomic reference, embedding-readout (when present),
-and scaled interaction energies per structure in FP64, then casts the total back
-to the original dtype. FP32 model weights, force/stress computation, and the
-other outputs retain their existing behavior; parameter quantization and final
-scalar rounding remain. Direct `ScaleShiftMACE.forward` calls accept the same
-keyword. The option requires a device with FP64 support; MPS is unsupported.
-Models that override `ScaleShiftMACE.forward`, including PolarMACE, are rejected
-by the ASE opt-in path because they define different total-energy expressions.
-
-### MACE-Polar: Electrostatics foundation models
-
-PolarMACE checkpoints are electrostatics foundation models for molecular chemistry, trained on the OMol25 dataset.
-For usage, outputs, and training/finetuning details, see the PolarMACE guide:
-
-- <https://mace-docs.readthedocs.io/en/latest/guide/polar_mace.html>
-
-### Finetuning foundation models
-
-To finetune one of the mace-mp-0 foundation model, you can use the `mace_run_train` script with the extra argument `--foundation_model=model_type`. For example to finetune the small model on a new dataset, you can use:
-
-```sh
-mace_run_train \
-  --name="MACE" \
-  --foundation_model="small" \
-  --train_file="train.xyz" \
-  --valid_fraction=0.05 \
-  --test_file="test.xyz" \
-  --energy_weight=1.0 \
-  --forces_weight=1.0 \
-  --E0s="average" \
-  --lr=0.01 \
-  --scaling="rms_forces_scaling" \
-  --batch_size=2 \
-  --max_num_epochs=6 \
-  --ema \
-  --ema_decay=0.99 \
-  --amsgrad \
-  --default_dtype="float32" \
-  --device=cuda \
-  --seed=3
-```
-
-Other options are "medium" and "large", or the path to a foundation model.
-If you want to finetune another model, the model will be loaded from the path provided `--foundation_model=$path_model`, all the hypers will be extracted automatically.
-
-## Caching
-
-By default automatically downloaded models, like mace_mp, mace_off and data for fine tuning, end up in `~/.cache/mace`. The path can be changed by using
-the environment variable XDG_CACHE_HOME. When set, the new cache path expands to $XDG_CACHE_HOME/.cache/mace
-
-## What changes in MACE v1.0
-
-MACE v1.0 is a rewrite, and it does not carry every surface of the 0.3.x line.
-The options, commands, classes and output keys that go away, or that survive
-only under a more general mechanism, now say so when you use them: they raise a
-`FutureWarning` and write the same text to the run log. Nothing changes about
-what they do in 0.3.x.
-
-A warning fires only for something you asked for. A flag warns when you pass it,
-not when it merely has a default, and a command warns when you run it. To see
-the whole list at once, including the parts that have no single moment to warn
-at, run:
-
-```sh
-python -m mace.tools.deprecation
-```
-
-Each entry says whether v1.0 removes the feature outright or replaces it with a
-more general mechanism, and why. The v1.0 migration guide will carry the new
-spellings; these warnings deliberately do not name v1 commands, because the
-last 0.3.x release ships before the v1 CLI exists.
-
-Every message starts with `MACE v1.0`, so one filter silences all of them:
-
-```python
-import warnings
-warnings.filterwarnings("ignore", message="MACE v1.0", category=FutureWarning)
-```
-
-`module="mace"` does not work here, because the warning is attributed to the
-caller that passed the option rather than to a module inside the package.
-
-## Development
-
-Before opening a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md): while the
-v1 rewrite is under way, where a change belongs depends on what it touches.
-
-This project uses [pre-commit](https://pre-commit.com/) to execute code formatting and linting on commit.
-We also use `black`, `isort`, `pylint`, and `mypy`.
-We recommend setting up your development environment by installing the `dev` packages
-into your python environment:
-
-```bash
-pip install -e ".[dev]"
-pre-commit install
-```
-
-The second line will initialise `pre-commit` to automatically run code checks on commit.
-We have CI set up to check this, but we _highly_ recommend that you run those commands
-before you commit (and push) to avoid accidentally committing bad code.
-
-### Running the tests
-
-The test suite is organised by what each test needs to run:
-
-| Directory | Contents | Extra requirements |
-|---|---|---|
-| `tests/unit` | fast, CPU-only unit tests | — |
-| `tests/workflows` | end-to-end CLI trainings (subprocess) | — |
-| `tests/backends` | e3nn ↔ cueq/oeq parity and converters | `cueq` / `oeq` extras (GPU for execution) |
-| `tests/extensions/<x>` | polar / les / torchsim / schedulefree | the extension's dependency |
-| `tests/foundations` | foundation-model loaders (downloads) | network, opt-in |
-| `tests/integrations/<x>` | LAMMPS (and future integrations) | see `tests/integrations/README.md` |
-| `tests/benchmarks` | performance measurements | GPU |
-
-Capabilities a test needs (a GPU, an optional package, network access) are
-pytest markers enforced by `tests/conftest.py`: locally, tests whose
-requirements are missing are skipped; CI jobs export `MACE_REQUIRE_CAPS` to
-turn those skips into failures. Network downloads are opt-in via
-`MACE_CI_ALLOW_NETWORK=1`.
-
-```bash
-pytest tests/unit                             # quick check
-pytest tests -m "not slow and not network"    # smoke over everything runnable
-```
-
-Every CI test job runs through the `.github/actions/run-tests` composite
-action, whose inputs (`tests`, `markers`, `require-caps`, `allow-network`,
-`splits`, `coverage`, ...) map 1:1 to pytest flags — to reproduce a job
-locally, read its `with:` block in the workflow and run the equivalent pytest
-command (e.g. the unit job is `pytest tests/unit -m "not slow" -n auto`).
-
-We are happy to accept pull requests under an [MIT license](https://choosealicense.com/licenses/mit/). Please copy/paste the license text as a comment into your pull request.
-
-## Contributing
-
-Bug fixes are always welcome, on both lines. New features are best built
-directly in v1; where that is not possible they are accepted into v0.3 if they
-are self-contained and tested on numbers we can reproduce. Changes to core or
-shared code go into v1 only. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
-details and the reasoning.
+See [`examples/finetune_mace_sog.py`](examples/finetune_mace_sog.py) for the full
+fine-tuning, held-out evaluation, and Symmetrix-XL bundle export workflow.
 
 ## References
 
-If you use this code, please cite our papers:
-
 ```bibtex
-@inproceedings{Batatia2022mace,
-  title={{MACE}: Higher Order Equivariant Message Passing Neural Networks for Fast and Accurate Force Fields},
-  author={Ilyes Batatia and David Peter Kovacs and Gregor N. C. Simm and Christoph Ortner and Gabor Csanyi},
-  booktitle={Advances in Neural Information Processing Systems},
-  editor={Alice H. Oh and Alekh Agarwal and Danielle Belgrave and Kyunghyun Cho},
-  year={2022},
-  url={https://openreview.net/forum?id=YPpSngE-ZU}
+@article{ji2025sognet,
+  author  = {Ji, Yajie and Liang, Jiuyang and Xu, Zhenli},
+  title   = {Machine-learning interatomic potentials for long-range systems},
+  journal = {Phys. Rev. Lett.},
+  volume  = {135},
+  number  = {17},
+  pages   = {178001},
+  year    = {2025},
+  doi     = {10.1103/ssp9-7s81},
 }
 
-@misc{Batatia2022Design,
-  title = {The Design Space of E(3)-Equivariant Atom-Centered Interatomic Potentials},
-  author = {Batatia, Ilyes and Batzner, Simon and Kov{\'a}cs, D{\'a}vid P{\'e}ter and Musaelian, Albert and Simm, Gregor N. C. and Drautz, Ralf and Ortner, Christoph and Kozinsky, Boris and Cs{\'a}nyi, G{\'a}bor},
-  year = {2022},
-  number = {arXiv:2205.06643},
-  eprint = {2205.06643},
-  eprinttype = {arxiv},
-  doi = {10.48550/arXiv.2205.06643},
-  archiveprefix = {arXiv}
- }
+@article{ji2026sognet,
+  author  = {Ji, Yajie and Liang, Jiuyang and Xu, Zhenli},
+  title   = {Accurate learning of long-range interatomic potentials by coupling
+             {C}artesian atomic cluster expansion and sum-of-{G}aussians neural
+             networks},
+  journal = {J. Chem. Phys.},
+  volume  = {164},
+  number  = {2},
+  pages   = {024109},
+  year    = {2026},
+  doi     = {10.1063/5.0303312},
+}
+
+@inproceedings{mace,
+  author    = {Batatia, Ilyes and Kov\'acs, D\'avid P\'eter and Simm, Gregor N.
+               C. and Ortner, Christoph and Cs\'anyi, G\'abor},
+  title     = {{MACE}: Higher order equivariant message passing neural networks
+               for fast and accurate force fields},
+  booktitle = {Advances in Neural Information Processing Systems},
+  volume    = {35},
+  pages     = {11423--11436},
+  year      = {2022},
+}
+
+@article{cheng2025les,
+  author  = {Cheng, Bingqing},
+  title   = {Latent {E}wald summation for machine learning of long-range
+             interactions},
+  journal = {npj Comput. Mater.},
+  volume  = {11},
+  pages   = {80},
+  year    = {2025},
+  doi     = {10.1038/s41524-025-01577-7},
+}
+
+@article{zhang2021scan0,
+  author  = {Zhang, Chunyi and Tang, Fujie and Chen, Mohan and Xu, Jianhang and
+             Zhang, Linfeng and Qiu, Diana Y. and Perdew, John P. and
+             Klein, Michael L. and Wu, Xifan},
+  title   = {Modeling liquid water by climbing up {J}acob's ladder in density
+             functional theory facilitated by using deep neural network potentials},
+  journal = {J. Phys. Chem. B},
+  volume  = {125},
+  number  = {41},
+  pages   = {11444--11456},
+  year    = {2021},
+  doi     = {10.1021/acs.jpcb.1c03884},
+}
+
+@article{huang2021lgps,
+  author  = {Huang, Jianxing and Zhang, Linfeng and Wang, Han and Zhao, Jinbao and
+             Cheng, Jun and E, Weinan},
+  title   = {Deep potential generation scheme and simulation protocol for the
+             {Li$_{10}$GeP$_2$S$_{12}$}-type superionic conductors},
+  journal = {J. Chem. Phys.},
+  volume  = {154},
+  number  = {9},
+  pages   = {094703},
+  year    = {2021},
+  doi     = {10.1063/5.0041849},
+}
+
+@article{lammps,
+  author  = {Thompson, Aidan P. and Aktulga, H. Metin and Berger, Richard and
+             Bolintineanu, Dan S. and Brown, W. Michael and Crozier, Paul S.
+             and in 't Veld, Pieter J. and Kohlmeyer, Axel and Moore, Stan G.
+             and Nguyen, Trung Dac and others},
+  title   = {{LAMMPS}---a flexible simulation tool for particle-based materials
+             modeling at the atomic, meso, and continuum scales},
+  journal = {Comput. Phys. Commun.},
+  volume  = {271},
+  pages   = {108171},
+  year    = {2022},
+  doi     = {10.1016/j.cpc.2021.108171},
+}
 ```
-
-## Contact
-
-If you have any questions, please contact us at <ilyes.batatia@ens-paris-saclay.fr>.
-
-For bugs or feature requests, please use [GitHub Issues](https://github.com/ACEsuit/mace/issues).
-
-## License
-
-The MACE code is published and distributed under the [MIT License](LICENSE.md). (Note that some of the models linked above come with different licenses).

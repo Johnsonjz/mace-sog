@@ -55,6 +55,7 @@ from .models import (
     EnergyDipolesMACE,
     ScaleShiftMACE,
 )
+from .sog import MACESOG, MACESOGDeployable
 from .radial import BesselBasis, GaussianBasis, PolynomialCutoff, ZBLBasis
 from .symmetric_contraction import SymmetricContraction
 from .utils import (
@@ -121,6 +122,8 @@ __all__ = [
     "MACE",
     "ScaleShiftMACE",
     "MACELES",
+    "MACESOG",
+    "MACESOGDeployable",
     "AtomicDipolesMACE",
     "AtomicDielectricMACE",
     "EnergyDipolesMACE",
